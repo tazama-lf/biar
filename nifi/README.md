@@ -134,6 +134,7 @@ The core pools (`evaluation`, `enrichment`, `raw_history`, `event_history`, `con
 | `NIFI_API_WAIT_RETRIES` / `NIFI_API_WAIT_DELAY_SECONDS` | `60` / `5`                            | Wait for the API and for write access to the canvas        |
 | `NIFI_ENABLE_RETRIES` / `NIFI_ENABLE_DELAY_SECONDS` | `30` / `5`                               | Wait for controller services to enable                     |
 | `NIFI_START_RETRIES`                               | `10`                                      | Attempts to get every component running                    |
+| `ORCHESTRATOR_API_KEY`                             | none (required)                           | Sent by the trigger processors as the `x-api-key` header; must match the automation orchestrator's value. Generate one with `openssl rand -hex 32` |
 
 ### Authentication
 
@@ -142,6 +143,8 @@ The core pools (`evaluation`, `enrichment`, `raw_history`, `event_history`, `con
 ### Re-runs
 
 `init.sh` records its progress as the Parameter Context description (`tazama-init:in-progress`, then `tazama-init:complete`). If `nifi-init` is restarted after a failed enable or start, it resumes. After a completed run, and for flows imported by hand or by an older `init.sh` (no marker), it leaves services and flow state untouched, so a flow an operator stopped stays stopped.
+
+A flow imported before `ORCHESTRATOR_API_KEY` existed does not send the header. Upgrade it in this order: set the key and recreate the NiFi container (`${ORCHESTRATOR_API_KEY}` only resolves in a container created with the variable), add the property `x-api-key` = `${ORCHESTRATOR_API_KEY}` to each InvokeHTTP processor that calls `/checksubmit`, then deploy the new orchestrator.
 
 ### tazama-stack
 
