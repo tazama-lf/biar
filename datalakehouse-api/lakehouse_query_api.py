@@ -50,21 +50,46 @@ def _build_spark() -> SparkSession:
         .config("spark.default.parallelism", os.getenv("QUERY_API_SPARK_DEFAULT_PARALLELISM", "16"))
         .config("spark.network.timeout", os.getenv("QUERY_API_SPARK_NETWORK_TIMEOUT", "300s"))
         .config("spark.executor.heartbeatInterval", os.getenv("QUERY_API_SPARK_HEARTBEAT_INTERVAL", "60s"))
-        .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
-        .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
+        # /execute_sql runs caller-supplied SQL against tenant-filtered temp
+        # views registered from GOLD_PATHS. Nothing else may be addressable:
+        #  - runSQLOnFiles=false blocks direct file queries such as
+        #    parquet.`/warehouse/bronze/...` or text.`/etc/...`;
+        #  - HoodieSparkSessionExtension is deliberately NOT loaded: it adds
+        #    path-taking table-valued functions (hudi_table_changes, ...) that
+        #    bypass the registry. Reads use spark.read.format("hudi"), which
+        #    only needs the Hudi bundle on the classpath.
+        .config("spark.sql.runSQLOnFiles", "false")
         .config("spark.sql.adaptive.enabled", "true")
         .config("spark.sql.adaptive.coalescePartitions.enabled", "true")
         .config("spark.sql.adaptive.advisoryPartitionSizeInBytes", os.getenv("QUERY_API_SPARK_ADVISORY_PARTITION_SIZE", "32mb"))
         .config("spark.sql.files.maxPartitionBytes", os.getenv("QUERY_API_SPARK_MAX_PARTITION_BYTES", "32mb"))
     )
     if spark_jars:
-        builder = (
-            builder
-            .config("spark.sql.extensions", "org.apache.spark.sql.hudi.HoodieSparkSessionExtension")
-            .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.hudi.catalog.HoodieCatalog")
-            .config("spark.jars", spark_jars)
-        )
+        builder = builder.config("spark.jars", spark_jars)
     return builder.getOrCreate()
+
+
+# Built-in SQL functions removed from the session because /execute_sql runs
+# caller-supplied SQL: reflect / java_method invoke arbitrary static Java
+# methods (e.g. System.getenv to read secrets from the API's environment).
+_DISABLED_SQL_FUNCTIONS = ("reflect", "java_method")
+
+
+def _disable_sql_functions(spark: SparkSession) -> None:
+    """Drop _DISABLED_SQL_FUNCTIONS from this session's function registry.
+
+    Done on the registry rather than by matching SQL text, so every spelling
+    (case, backticks, nesting) resolves to "undefined function". Raises if a
+    function is still resolvable afterwards, so the session is never used
+    unhardened.
+    """
+    registry = spark._jsparkSession.sessionState().functionRegistry()
+    ident_cls = spark._jvm.org.apache.spark.sql.catalyst.FunctionIdentifier
+    for name in _DISABLED_SQL_FUNCTIONS:
+        ident = ident_cls.apply(name)
+        registry.dropFunction(ident)
+        if registry.functionExists(ident):
+            raise RuntimeError(f"could not disable SQL function '{name}'")
 
 
 def get_spark() -> SparkSession:
@@ -73,10 +98,13 @@ def get_spark() -> SparkSession:
         if _spark is None or _spark._sc._jvm is None:
             logger.warning("Spark session missing or dead — recreating.")
             try:
-                _spark = _build_spark()
-                _spark.sparkContext.setLogLevel("WARN")
-                _spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
-                _spark.conf.set("spark.sql.session.timeZone", "UTC")
+                spark = _build_spark()
+                spark.sparkContext.setLogLevel("WARN")
+                spark.conf.set("spark.sql.sources.partitionOverwriteMode", "dynamic")
+                spark.conf.set("spark.sql.session.timeZone", "UTC")
+                _disable_sql_functions(spark)
+                # Publish only a fully hardened session.
+                _spark = spark
                 logger.info("Spark session created successfully.")
             except Exception as exc:
                 logger.error(f"Failed to create Spark session: {exc}")
@@ -133,7 +161,6 @@ SPARK_JOB_TIMEOUT = 120
 WAREHOUSE_ROOT = os.getenv("WAREHOUSE_ROOT", "/opt/Tazama_Warehouse")
 
 
-alerts_bronze_path      = f"{WAREHOUSE_ROOT}/bronze/alerts"
 alerts_silver_path      = f"{WAREHOUSE_ROOT}/silver/alerts"
 alerts_gold_path        = f"{WAREHOUSE_ROOT}/gold/alerts"
 cases_gold_path         = f"{WAREHOUSE_ROOT}/gold/cases"
@@ -150,9 +177,6 @@ evaluation              = f"{WAREHOUSE_ROOT}/gold/evaluation"
 entity_gold_path       = f"{WAREHOUSE_ROOT}/gold/entity"
 comments_gold_path     = f"{WAREHOUSE_ROOT}/gold/comments"
 typologies_gold_path     = f"{WAREHOUSE_ROOT}/gold/typologies"
-rules_bronze_path         = f"{WAREHOUSE_ROOT}/bronze/rule"
-typologies_bronze_path         = f"{WAREHOUSE_ROOT}/bronze/typologies"
-alerts_bronze_path         = f"{WAREHOUSE_ROOT}/bronze/alerts"
 metrics_tms_gold_path     = f"{WAREHOUSE_ROOT}/gold/metrics/tms"
 
 VIEWS_ROOT                            = f"{WAREHOUSE_ROOT}/views"
@@ -196,9 +220,6 @@ GOLD_PATHS = {
     "tx_network_accounts_edges":       vw_tx_network_accounts_edges_path,
     "tx_network_counterparties_edges": vw_tx_network_counterparties_edges_path,
     "counterparty_account_links":      vw_counterparty_account_links_path,
-    "alerts_bronze":                   alerts_bronze_path,
-    "rules_bronze":                    rules_bronze_path,
-    "typologies_bronze":               typologies_bronze_path,
     "metrics_tms":                     metrics_tms_gold_path,
 }
 
